@@ -1,0 +1,19 @@
+﻿# Python & Virtual Environment
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node / React Frontend
+frontend/node_modules/
+frontend/dist/
+.env
+.env.local
+
+# Large Archives & Temp Files
+*.zip
+*.npz
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
