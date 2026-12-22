@@ -6,6 +6,7 @@ const API_BASE = import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000";
 export default function App() {
   const [activeTab, setActiveTab] = useState("character");
   const [mode, setMode] = useState("auto");
+  const [seqMode, setSeqMode] = useState("alphabet");
   const [brushSize, setBrushSize] = useState(16);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -115,7 +116,7 @@ export default function App() {
     try {
       const formData = new FormData();
       formData.append("file", fileBlob, "sequence.png");
-      formData.append("prefer_domain", mode);
+      formData.append("prefer_domain", seqMode);
 
       const res = await fetch(`${API_BASE}/api/predict/sequence`, {
         method: "POST",
@@ -340,6 +341,22 @@ export default function App() {
             <span style={{ fontSize: "0.85rem", color: "#9ca3af" }}>Write a word or full sentence with spaces</span>
           </div>
 
+          <div className="mode-pills">
+            {[
+              { id: "alphabet", label: "Letters (A-Z)" },
+              { id: "auto", label: "Alphanumeric (Auto)" },
+              { id: "digit", label: "Digits (0-9)" },
+            ].map((m) => (
+              <button
+                key={m.id}
+                className={`pill ${seqMode === m.id ? "active" : ""}`}
+                onClick={() => setSeqMode(m.id)}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
           <div className="canvas-wrapper">
             <canvas
               ref={seqCanvasRef}
@@ -349,6 +366,9 @@ export default function App() {
               onMouseMove={(e) => moveDraw(e, seqCanvasRef, isDrawingSeq, 12)}
               onMouseUp={() => stopDraw(setIsDrawingSeq)}
               onMouseLeave={() => stopDraw(setIsDrawingSeq)}
+              onTouchStart={(e) => startDraw(e, seqCanvasRef, setIsDrawingSeq)}
+              onTouchMove={(e) => moveDraw(e, seqCanvasRef, isDrawingSeq, 12)}
+              onTouchEnd={() => stopDraw(setIsDrawingSeq)}
             />
           </div>
 

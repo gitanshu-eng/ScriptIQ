@@ -1,4 +1,9 @@
-﻿import base64
+r"""
+ScriptIQ - Phase 7: Production FastAPI Backend Server
+Location: D:/CodeAlpha/ScriptIQ/backend/main.py
+"""
+
+import base64
 import io
 import json
 import os
@@ -17,12 +22,11 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+from ml_engine.predictor import ScriptIQPredictor, DIGIT_LABELS, ALPHABET_LABELS
+from ml_engine.gradcam import GradCAMExplainer
+from ml_engine.crnn_model import decode_ctc_predictions
+
 MODELS_DIR = os.path.join(ROOT_DIR, "saved_models")
-DIGIT_LABELS = [str(i) for i in range(10)]
-ALPHABET_LABELS = [chr(65 + i) for i in range(26)]
-VOCAB_CHARS = DIGIT_LABELS + ALPHABET_LABELS
-IDX_TO_CHAR = {idx: ch for idx, ch in enumerate(VOCAB_CHARS)}
-CTC_BLANK_INDEX = 36
 
 app = FastAPI(
     title="ScriptIQ AI Engine API",
@@ -39,7 +43,9 @@ app.add_middleware(
 )
 
 
-class SmartPreprocessor:
+class BuiltinPreprocessor:
+    """Self-contained OpenCV Smart Preprocessor (Auto-Polarity, Otsu Denoise, Center-of-Mass 28x28)."""
+
     def to_grayscale(self, img: np.ndarray) -> np.ndarray:
         if img.ndim == 2:
             return img.astype(np.uint8)
@@ -51,6 +57,7 @@ class SmartPreprocessor:
 
     def denoise_and_threshold(self, gray: np.ndarray) -> np.ndarray:
         blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+        # Auto-invert if background is light (mean intensity > 127)
         if float(np.mean(blurred)) > 127.0:
             _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
             inv = 255 - blurred
@@ -90,116 +97,15 @@ class SmartPreprocessor:
         return tensor, centered
 
 
-class ScriptIQPredictor:
-    def __init__(self, digit_model, alphabet_model, confidence_threshold=0.75, margin_threshold=0.25):
-        self.digit_model = digit_model
-        self.alphabet_model = alphabet_model
-        self.confidence_threshold = confidence_threshold
-        self.margin_threshold = margin_threshold
-
-    @staticmethod
-    def _normalized_entropy(probs: np.ndarray) -> float:
-        clipped = np.clip(probs, 1e-9, 1.0)
-        return float(-np.sum(clipped * np.log(clipped)) / np.log(len(probs)))
-
-    def _analyze(self, probs: np.ndarray, labels: list, domain: str) -> dict:
-        top3_idx = np.argsort(probs)[::-1][:3]
-        top3 = [
-            {
-                "label": labels[i],
-                "class_index": int(i),
-                "confidence": round(float(probs[i]) * 100.0, 2),
-                "probability": float(probs[i]),
-                "domain": domain,
-            }
-            for i in top3_idx
-        ]
-        top1_p, top2_p = float(probs[top3_idx[0]]), float(probs[top3_idx[1]])
-        margin = top1_p - top2_p
-        norm_ent = self._normalized_entropy(probs)
-
-        reasons = []
-        if top1_p < self.confidence_threshold:
-            reasons.append(f"Low top confidence ({top1_p*100:.1f}% < {self.confidence_threshold*100:.0f}%)")
-        if margin < self.margin_threshold:
-            reasons.append(f"Close runner-up '{top3[1]['label']}' ({top2_p*100:.1f}%)")
-
-        is_uncertain = len(reasons) > 0
-        return {
-            "prediction": top3[0]["label"],
-            "class_index": top3[0]["class_index"],
-            "confidence": top3[0]["confidence"],
-            "top_3": top3,
-            "is_uncertain": is_uncertain,
-            "uncertainty_reason": " | ".join(reasons) if is_uncertain else "High confidence prediction.",
-            "margin": round(margin * 100.0, 2),
-            "normalized_entropy": round(norm_ent, 4),
-            "domain": domain,
-        }
-
-    def predict(self, tensor_28x28x1: np.ndarray, mode: str = "auto") -> dict:
-        batch = np.expand_dims(tensor_28x28x1, axis=0) if tensor_28x28x1.ndim == 3 else tensor_28x28x1
-        mode = mode.lower().strip()
-        if mode == "digit":
-            return self._analyze(self.digit_model.predict(batch, verbose=0)[0], DIGIT_LABELS, "digit")
-        if mode == "alphabet":
-            return self._analyze(self.alphabet_model.predict(batch, verbose=0)[0], ALPHABET_LABELS, "alphabet")
-
-        d_res = self._analyze(self.digit_model.predict(batch, verbose=0)[0], DIGIT_LABELS, "digit")
-        a_res = self._analyze(self.alphabet_model.predict(batch, verbose=0)[0], ALPHABET_LABELS, "alphabet")
-        d_score = (d_res["confidence"] / 100.0) * (1.0 - d_res["normalized_entropy"])
-        a_score = (a_res["confidence"] / 100.0) * (1.0 - a_res["normalized_entropy"])
-        winner, runner = (d_res, a_res) if d_score >= a_score else (a_res, d_res)
-        winner["alternate_domain_best"] = {
-            "label": runner["prediction"],
-            "confidence": runner["confidence"],
-            "domain": runner["domain"],
-        }
-        return winner
-
-
-class GradCAMExplainer:
-    def __init__(self, model: tf.keras.Model, target_layer_name: str = "last_conv_layer"):
-        target_layer = model.get_layer(target_layer_name)
-        self.grad_model = tf.keras.models.Model(inputs=model.inputs, outputs=[target_layer.output, model.output])
-
-    def generate_overlay(self, img_28x28x1: np.ndarray, class_idx: int, upscale_size=(224, 224), alpha=0.55) -> dict:
-        batch = tf.cast(np.expand_dims(img_28x28x1, axis=0), tf.float32)
-        with tf.GradientTape() as tape:
-            conv_out, preds = self.grad_model(batch, training=False)
-            score = preds[:, class_idx]
-        grads = tape.gradient(score, conv_out)
-        pooled = tf.reduce_mean(grads, axis=(0, 1, 2))
-        heatmap = tf.squeeze(tf.linalg.matmul(conv_out[0], pooled[..., tf.newaxis]))
-        heatmap = tf.maximum(heatmap, 0.0)
-        max_v = tf.math.reduce_max(heatmap)
-        if max_v > 0:
-            heatmap = heatmap / max_v
-
-        heat_28 = np.clip(cv2.resize(heatmap.numpy(), (28, 28), interpolation=cv2.INTER_CUBIC), 0.0, 1.0)
-        orig_up = cv2.resize((img_28x28x1[:, :, 0] * 255).astype(np.uint8), upscale_size, interpolation=cv2.INTER_NEAREST)
-        heat_up = cv2.resize((heat_28 * 255).astype(np.uint8), upscale_size, interpolation=cv2.INTER_CUBIC)
-        heat_rgb = cv2.cvtColor(cv2.applyColorMap(heat_up, cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
-        overlay_rgb = cv2.addWeighted(cv2.cvtColor(orig_up, cv2.COLOR_GRAY2RGB), 1.0 - alpha, heat_rgb, alpha, 0)
-        return {"heatmap_rgb": heat_rgb, "overlay_rgb": overlay_rgb}
-
-
-def decode_ctc_text(probs: np.ndarray) -> str:
-    input_len = np.ones(probs.shape[0]) * probs.shape[1]
-    decoded, _ = tf.keras.backend.ctc_decode(probs, input_length=input_len, greedy=True)
-    seq = decoded[0].numpy()[0]
-    return "".join([IDX_TO_CHAR[int(i)] for i in seq if 0 <= i < len(VOCAB_CHARS)])
-
-
-preprocessor = SmartPreprocessor()
+preprocessor = BuiltinPreprocessor()
 predictor: Optional[ScriptIQPredictor] = None
 digit_gradcam: Optional[GradCAMExplainer] = None
 alphabet_gradcam: Optional[GradCAMExplainer] = None
 crnn_model: Optional[tf.keras.Model] = None
 
 
-def to_b64_png(img_arr: np.ndarray) -> str:
-    bgr = cv2.cvtColor(img_arr, cv2.COLOR_RGB2BGR) if (img_arr.ndim == 3 and img_arr.shape[2] == 3) else img_arr
+def numpy_to_base64_png(img_array: np.ndarray) -> str:
+    bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR) if (img_array.ndim == 3 and img_array.shape[2] == 3) else img_array
     _, buf = cv2.imencode(".png", bgr)
     return "data:image/png;base64," + base64.b64encode(buf).decode("utf-8")
 
@@ -207,33 +113,42 @@ def to_b64_png(img_arr: np.ndarray) -> str:
 @app.on_event("startup")
 def load_ai_engines():
     global predictor, digit_gradcam, alphabet_gradcam, crnn_model
-    d_path = os.path.join(MODELS_DIR, "digit_cnn.keras")
-    a_path = os.path.join(MODELS_DIR, "alphabet_cnn.keras")
-    c_path = os.path.join(MODELS_DIR, "crnn_sequence_model.keras")
 
-    print("=" * 60)
+    digit_path = os.path.join(MODELS_DIR, "digit_cnn.keras")
+    alpha_path = os.path.join(MODELS_DIR, "alphabet_cnn.keras")
+    crnn_path = os.path.join(MODELS_DIR, "crnn_sequence_model.keras")
+
+    print("=" * 65)
     print("STARTING SCRIPTIQ FASTAPI AI ENGINE...")
-    d_mdl = tf.keras.models.load_model(d_path) if os.path.exists(d_path) else None
-    a_mdl = tf.keras.models.load_model(a_path) if os.path.exists(a_path) else None
+    d_mdl = tf.keras.models.load_model(digit_path) if os.path.exists(digit_path) else None
+    a_mdl = tf.keras.models.load_model(alpha_path) if os.path.exists(alpha_path) else None
+
     if d_mdl and a_mdl:
-        predictor = ScriptIQPredictor(d_mdl, a_mdl)
-        digit_gradcam = GradCAMExplainer(d_mdl)
-        alphabet_gradcam = GradCAMExplainer(a_mdl)
-        print("Digit CNN, Alphabet CNN & Grad-CAM XAI Loaded!")
+        predictor = ScriptIQPredictor(
+            digit_model=d_mdl,
+            alphabet_model=a_mdl,
+            confidence_threshold=0.75,
+            margin_threshold=0.25,
+        )
+        digit_gradcam = GradCAMExplainer(d_mdl, target_layer_name="last_conv_layer")
+        alphabet_gradcam = GradCAMExplainer(a_mdl, target_layer_name="last_conv_layer")
+        print("Digit CNN & Alphabet CNN + Grad-CAM XAI Loaded!")
     else:
-        print(f"Warning: .keras CNN models not found in {MODELS_DIR}")
+        print(f"Warning: CNN models not found in {MODELS_DIR}.")
 
-    if os.path.exists(c_path):
-        crnn_model = tf.keras.models.load_model(c_path, compile=False)
-        print("CRNN + BiLSTM + CTC Sequence Model Loaded!")
-    print("=" * 60)
+    if os.path.exists(crnn_path):
+        crnn_model = tf.keras.models.load_model(crnn_path, compile=False)
+        print("CRNN + BiLSTM + CTC Word Sequence Model Loaded!")
+    else:
+        print(f"Warning: {crnn_path} not found.")
+    print("=" * 65)
 
 
-def read_upload(file_bytes: bytes) -> np.ndarray:
+def read_upload_to_numpy(file_bytes: bytes) -> np.ndarray:
     try:
         return np.array(Image.open(io.BytesIO(file_bytes)))
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid image: {exc}")
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {str(exc)}")
 
 
 @app.get("/api/health")
@@ -241,8 +156,8 @@ def health_check():
     return {
         "status": "online",
         "models_loaded": {
-            "digit_cnn": predictor is not None,
-            "alphabet_cnn": predictor is not None,
+            "digit_cnn": predictor is not None and predictor.digit_model is not None,
+            "alphabet_cnn": predictor is not None and predictor.alphabet_model is not None,
             "crnn_sequence": crnn_model is not None,
         },
     }
@@ -251,41 +166,55 @@ def health_check():
 @app.post("/api/predict/character")
 async def predict_character(file: UploadFile = File(...), mode: str = Form("auto")):
     if predictor is None:
-        raise HTTPException(status_code=503, detail="Models not loaded. Extract .keras files into saved_models/.")
-    t0 = time.perf_counter()
-    raw_np = read_upload(await file.read())
-    tensor, centered_28 = preprocessor.preprocess_single(raw_np)
-    if float(tensor.max()) == 0.0:
-        raise HTTPException(status_code=400, detail="No handwriting strokes detected.")
+        raise HTTPException(status_code=503, detail="AI models are not loaded. Check saved_models/ directory.")
 
-    res = predictor.predict(tensor, mode=mode)
-    explainer = digit_gradcam if res["domain"] == "digit" else alphabet_gradcam
-    xai = explainer.generate_overlay(tensor, class_idx=res["class_index"])
-    prep_up = cv2.resize(centered_28, (224, 224), interpolation=cv2.INTER_NEAREST)
+    start_time = time.perf_counter()
+    raw_np = read_upload_to_numpy(await file.read())
+    tensor_28x28x1, centered_28 = preprocessor.preprocess_single(raw_np)
+
+    if float(tensor_28x28x1.max()) == 0.0:
+        raise HTTPException(status_code=400, detail="No handwriting strokes detected in the image.")
+
+    result = predictor.predict(tensor_28x28x1, mode=mode)
+    explainer = digit_gradcam if result["domain"] == "digit" else alphabet_gradcam
+    xai_pack = explainer.generate_overlay(
+        tensor_28x28x1,
+        class_idx=result["class_index"],
+        upscale_size=(224, 224),
+        alpha=0.55,
+    )
+
+    prep_upscaled = cv2.resize(centered_28, (224, 224), interpolation=cv2.INTER_NEAREST)
+    latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
 
     return {
-        **res,
-        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        **result,
+        "latency_ms": latency_ms,
         "visualizations": {
-            "preprocessed_base64": to_b64_png(prep_up),
-            "gradcam_heatmap_base64": to_b64_png(xai["heatmap_rgb"]),
-            "gradcam_overlay_base64": to_b64_png(xai["overlay_rgb"]),
+            "preprocessed_base64": numpy_to_base64_png(prep_upscaled),
+            "gradcam_heatmap_base64": numpy_to_base64_png(xai_pack["heatmap_rgb"]),
+            "gradcam_overlay_base64": xai_pack["overlay_base64"],
         },
     }
 
 
 @app.post("/api/predict/sequence")
-async def predict_sequence(file: UploadFile = File(...), prefer_domain: str = Form("auto")):
+async def predict_word_or_sentence(file: UploadFile = File(...), prefer_domain: str = Form("alphabet")):
     if predictor is None:
-        raise HTTPException(status_code=503, detail="Models not loaded.")
-    t0 = time.perf_counter()
-    raw_np = read_upload(await file.read())
-    binary = preprocessor.denoise_and_threshold(preprocessor.to_grayscale(raw_np))
+        raise HTTPException(status_code=503, detail="AI models are not loaded yet.")
+
+    start_time = time.perf_counter()
+    raw_np = read_upload_to_numpy(await file.read())
+    gray = preprocessor.to_grayscale(raw_np)
+    binary = preprocessor.denoise_and_threshold(gray)
+
     if cv2.findNonZero(binary) is None:
         raise HTTPException(status_code=400, detail="No handwriting strokes detected.")
 
     num_labels, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    min_area = max(8, int(binary.shape[0] * binary.shape[1] * 0.0005))
+    img_h, img_w = binary.shape
+    min_area = max(8, int(img_h * img_w * 0.0005))
+
     raw_boxes = [
         [int(stats[i][0]), int(stats[i][1]), int(stats[i][2]), int(stats[i][3])]
         for i in range(1, num_labels)
@@ -295,72 +224,87 @@ async def predict_sequence(file: UploadFile = File(...), prefer_domain: str = Fo
         raise HTTPException(status_code=400, detail="Could not isolate character strokes.")
 
     raw_boxes.sort(key=lambda b: b[0])
-    merged = []
+    merged_boxes = []
     for box in raw_boxes:
-        if not merged:
-            merged.append(box)
+        if not merged_boxes:
+            merged_boxes.append(box)
         else:
-            px, py, pw, ph = merged[-1]
+            px, py, pw, ph = merged_boxes[-1]
             cx, cy, cw, ch = box
-            if min(px + pw, cx + cw) - max(px, cx) > 0.35 * min(pw, cw):
+            overlap_x = min(px + pw, cx + cw) - max(px, cx)
+            if overlap_x > 0.35 * min(pw, cw):
                 nx, ny = min(px, cx), min(py, cy)
-                merged[-1] = [nx, ny, max(px + pw, cx + cw) - nx, max(py + ph, cy + ch) - ny]
+                nw, nh = max(px + pw, cx + cw) - nx, max(py + ph, cy + ch) - ny
+                merged_boxes[-1] = [nx, ny, nw, nh]
             else:
-                merged.append(box)
+                merged_boxes.append(box)
 
-    gaps = [merged[i + 1][0] - (merged[i][0] + merged[i][2]) for i in range(len(merged) - 1)]
-    space_thresh = max(float(np.median([b[2] for b in merged])) * 0.65, np.median(gaps) * 1.8 if gaps else 25.0)
+    gaps = [merged_boxes[i + 1][0] - (merged_boxes[i][0] + merged_boxes[i][2]) for i in range(len(merged_boxes) - 1)]
+    avg_char_w = float(np.median([b[2] for b in merged_boxes]))
+    space_threshold = max(avg_char_w * 0.65, np.median(gaps) * 1.8 if gaps else 25.0)
 
     vis_rgb = cv2.cvtColor(binary, cv2.COLOR_GRAY2RGB)
-    chars_out, words, cur_word, confs = [], [], [], []
-    for idx, (x, y, w, h) in enumerate(merged):
-        c28 = preprocessor.crop_and_center(binary[y : y + h, x : x + w])
-        info = predictor.predict(np.expand_dims(c28.astype(np.float32) / 255.0, -1), mode=prefer_domain)
-        cur_word.append(info["prediction"])
-        confs.append(info["confidence"])
-        chars_out.append({"char": info["prediction"], "confidence": info["confidence"], "bbox": [x, y, w, h]})
-        cv2.rectangle(vis_rgb, (x, y), (x + w, y + h), (16, 185, 129), 2)
-        cv2.putText(vis_rgb, info["prediction"], (x, max(14, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (56, 189, 248), 1)
-        if idx < len(merged) - 1 and (merged[idx + 1][0] - (x + w)) > space_thresh:
-            words.append("".join(cur_word))
-            cur_word = []
-    if cur_word:
-        words.append("".join(cur_word))
+    recognized_chars, words_list, current_word, confidences = [], [], [], []
 
-    sentence = " ".join(words)
+    for idx, (x, y, w, h) in enumerate(merged_boxes):
+        centered_28 = preprocessor.crop_and_center(binary[y : y + h, x : x + w])
+        tensor = np.expand_dims(centered_28.astype(np.float32) / 255.0, axis=-1)
+        pred_info = predictor.predict(tensor, mode=prefer_domain)
+
+        current_word.append(pred_info["prediction"])
+        confidences.append(pred_info["confidence"])
+        recognized_chars.append({"char": pred_info["prediction"], "confidence": pred_info["confidence"], "bbox": [x, y, w, h]})
+
+        cv2.rectangle(vis_rgb, (x, y), (x + w, y + h), (16, 185, 129), 2)
+        cv2.putText(vis_rgb, pred_info["prediction"], (x, max(14, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (56, 189, 248), 1, cv2.LINE_AA)
+
+        if idx < len(merged_boxes) - 1 and (merged_boxes[idx + 1][0] - (x + w)) > space_threshold:
+            words_list.append("".join(current_word))
+            current_word = []
+
+    if current_word:
+        words_list.append("".join(current_word))
+
+    segmented_sentence = " ".join(words_list)
+
     crnn_words = []
-    if crnn_model is not None and merged:
-        groups, grp = [], [merged[0]]
-        for idx in range(len(merged) - 1):
-            if (merged[idx + 1][0] - (merged[idx][0] + merged[idx][2])) > space_thresh:
-                groups.append(grp)
-                grp = [merged[idx + 1]]
+    if crnn_model is not None and merged_boxes:
+        word_groups, cur_grp = [], [merged_boxes[0]]
+        for idx in range(len(merged_boxes) - 1):
+            if (merged_boxes[idx + 1][0] - (merged_boxes[idx][0] + merged_boxes[idx][2])) > space_threshold:
+                word_groups.append(cur_grp)
+                cur_grp = [merged_boxes[idx + 1]]
             else:
-                grp.append(merged[idx + 1])
-        groups.append(grp)
-        for g in groups:
+                cur_grp.append(merged_boxes[idx + 1])
+        word_groups.append(cur_grp)
+
+        for grp in word_groups:
             strip = np.zeros((32, 128), dtype=np.uint8)
-            slot_w = 120 // max(1, min(6, len(g)))
-            for ci, (bx, by, bw, bh) in enumerate(g[:6]):
+            n_c = min(6, len(grp))
+            slot_w = 120 // max(1, n_c)
+            for c_i, (bx, by, bw, bh) in enumerate(grp[:6]):
+                crop = binary[by : by + bh, bx : bx + bw]
                 scale = 22.0 / max(1, max(bw, bh))
-                nw, nh = max(8, min(slot_w - 2, int(round(bw * scale)))), max(8, min(24, int(round(bh * scale))))
-                rsz = cv2.resize(binary[by : by + bh, bx : bx + bw], (nw, nh), interpolation=cv2.INTER_AREA)
-                xp, yp = 4 + ci * slot_w + (slot_w - nw) // 2, (32 - nh) // 2
+                nw = max(8, min(slot_w - 2, int(round(bw * scale))))
+                nh = max(8, min(24, int(round(bh * scale))))
+                rsz = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
+                xp = 4 + c_i * slot_w + (slot_w - nw) // 2
+                yp = (32 - nh) // 2
                 strip[yp : yp + nh, xp : xp + nw] = rsz
             probs = crnn_model.predict(np.expand_dims(np.expand_dims(strip.astype(np.float32) / 255.0, -1), 0), verbose=0)
-            dec = decode_ctc_text(probs)
-            crnn_words.append(dec if dec else sentence)
+            decoded = decode_ctc_predictions(probs)[0]["text"]
+            crnn_words.append(decoded if decoded else segmented_sentence)
 
     return {
-        "text": sentence,
-        "crnn_ctc_text": " ".join(crnn_words) if crnn_words else sentence,
-        "words": words,
-        "word_count": len(words),
-        "character_count": len(chars_out),
-        "confidence": round(float(np.mean(confs)), 2) if confs else 0.0,
-        "characters": chars_out,
-        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        "annotated_image_base64": to_b64_png(vis_rgb),
+        "text": segmented_sentence,
+        "crnn_ctc_text": " ".join(crnn_words) if crnn_words else segmented_sentence,
+        "words": words_list,
+        "word_count": len(words_list),
+        "character_count": len(recognized_chars),
+        "confidence": round(float(np.mean(confidences)), 2) if confidences else 0.0,
+        "characters": recognized_chars,
+        "latency_ms": round((time.perf_counter() - start_time) * 1000.0, 2),
+        "annotated_image_base64": numpy_to_base64_png(vis_rgb),
     }
 
 
@@ -368,7 +312,9 @@ async def predict_sequence(file: UploadFile = File(...), prefer_domain: str = Fo
 def get_model_analytics():
     eval_path = os.path.join(MODELS_DIR, "evaluation_metrics.json")
     hist_path = os.path.join(MODELS_DIR, "training_history.json")
+    eval_data = json.load(open(eval_path)) if os.path.exists(eval_path) else {}
+    hist_data = json.load(open(hist_path)) if os.path.exists(hist_path) else {}
     return {
-        "evaluation": json.load(open(eval_path)) if os.path.exists(eval_path) else {},
-        "training_history": json.load(open(hist_path)) if os.path.exists(hist_path) else {},
+        "evaluation": eval_data,
+        "training_history": hist_data,
     }
